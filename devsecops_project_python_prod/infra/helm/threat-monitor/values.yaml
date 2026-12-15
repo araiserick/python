@@ -1,0 +1,79 @@
+global:
+  image:
+    repository: "otusteam.gitlab.yandexcloud.net/arais.erick/devsecops_project_python"
+    tag: "latest"
+    pullSecrets:
+      - name: gitlab-registry
+
+secrets:
+  jwtSecret: "dev-jwt-secret-change-me"
+  adminPassword: "admin-demo"
+
+redis:
+  enabled: true
+
+services:
+  collector:
+    enabled: true
+    name: collector
+    port: 8000
+    resources:
+      requests: { cpu: 50m, memory: 64Mi }
+      limits: { cpu: 200m, memory: 256Mi }
+    env:
+      - name: SERVICE_NAME
+        value: "collector"
+
+  analyzer:
+    enabled: true
+    name: analyzer
+    port: 8000
+    resources:
+      requests: { cpu: 50m, memory: 64Mi }
+      limits: { cpu: 300m, memory: 256Mi }
+    env:
+      - name: SERVICE_NAME
+        value: "analyzer"
+
+  responder:
+    enabled: true
+    name: responder
+    port: 8000
+    resources:
+      requests: { cpu: 50m, memory: 64Mi }
+      limits: { cpu: 200m, memory: 256Mi }
+    env:
+      - name: SERVICE_NAME
+        value: "responder"
+
+  reporter:
+    enabled: true
+    name: reporter
+    port: 8000
+    resources:
+      requests: { cpu: 100m, memory: 128Mi }
+      limits: { cpu: 500m, memory: 256Mi }
+    env:
+      - name: SERVICE_NAME
+        value: "reporter"
+
+  gateway:
+    enabled: true
+    name: gateway
+    port: 8000
+    resources:
+      requests: { cpu: 50m, memory: 64Mi }
+      limits: { cpu: 200m, memory: 256Mi }
+    env:
+      - name: SERVICE_NAME
+        value: "gateway"
+      - name: JWT_SECRET
+        valueFrom:
+          secretKeyRef:
+            name: threat-monitor-secrets
+            key: jwt-secret
+      - name: ADMIN_PASSWORD
+        valueFrom:
+          secretKeyRef:
+            name: threat-monitor-secrets
+            key: admin-password

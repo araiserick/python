@@ -1,0 +1,3 @@
+# Формат: CVE-ID [expires:YYYY-MM-DD] [reason:описание]
+# Пример:
+# CVE-2023-12345 expires:2026-06-01 reason:False positive in dev dependency

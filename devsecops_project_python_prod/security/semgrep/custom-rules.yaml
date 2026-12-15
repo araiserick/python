@@ -1,0 +1,27 @@
+rules:
+  - id: python-hardcoded-password
+    patterns:
+      - pattern: |
+          $VAR = "..."
+      - metavariable-regex:
+          metavariable: $VAR
+          regex: (?i)(password|passwd|secret|api_key|token)
+    message: "Possible hardcoded secret detected"
+    languages: [python]
+    severity: WARNING
+    
+  - id: python-sql-injection
+    patterns:
+      - pattern: |
+          cursor.execute(f"...")
+    message: "Possible SQL injection via f-string"
+    languages: [python]
+    severity: ERROR
+    
+  - id: python-shell-injection
+    patterns:
+      - pattern: |
+          os.system(f"...")
+    message: "Possible command injection via f-string"
+    languages: [python]
+    severity: ERROR

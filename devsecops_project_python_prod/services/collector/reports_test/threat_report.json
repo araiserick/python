@@ -1,0 +1,41 @@
+[
+  {
+    "ip": "192.168.1.10",
+    "event_count": 6,
+    "cvss": 7.7,
+    "malicious_count": 39,
+    "risk_score": 440.5,
+    "risk_level": "critical",
+    "action": {
+      "block": true,
+      "notify": true,
+      "log": true
+    }
+  },
+  {
+    "ip": "172.16.0.22",
+    "event_count": 6,
+    "cvss": 5.0,
+    "malicious_count": 28,
+    "risk_score": 317.0,
+    "risk_level": "critical",
+    "action": {
+      "block": true,
+      "notify": true,
+      "log": true
+    }
+  },
+  {
+    "ip": "10.0.0.5",
+    "event_count": 8,
+    "cvss": 4.1,
+    "malicious_count": 21,
+    "risk_score": 246.5,
+    "risk_level": "critical",
+    "action": {
+      "block": true,
+      "notify": true,
+      "log": true
+    }
+  }
+]

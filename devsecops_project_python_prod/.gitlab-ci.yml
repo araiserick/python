@@ -1,0 +1,300 @@
+stages:
+  - lint
+  - secret-scan
+  - sast
+  - sca
+  - test
+  - build
+  - sbom
+  - container-scan
+  - iac-scan
+  - deploy
+
+variables:
+  BUILDAH_FORMAT: docker
+  BUILDAH_ISOLATION: chroot
+  STORAGE_DRIVER: vfs
+  TRIVY_SEVERITY: "HIGH,CRITICAL"
+  TRIVY_EXIT_CODE: "1"
+  KUBE_NAMESPACE: "threat-monitor"
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  SERVICES_LIST: "collector,analyzer,responder,reporter,gateway"
+
+# ==================== 1. LINT ====================
+lint-python:
+  stage: lint
+  image: python:3.11-slim
+  tags: [ci]
+  script:
+    - pip install ruff==0.8.6
+    - ruff check services/
+    - ruff format --check services/
+  allow_failure: true  # мягкий гейт
+
+# ==================== 2. SECRET SCANNING ====================
+secret-scan:
+  stage: secret-scan
+  image:
+    name: zricethezav/gitleaks:latest
+    entrypoint: [""]
+  tags: [ci]
+  script:
+    - gitleaks detect --source . --verbose --redact --report-format json --report-path gitleaks-report.json
+  artifacts:
+    paths: [gitleaks-report.json]
+    when: always
+    expire_in: 1 week
+  allow_failure: false
+
+# ==================== 3. SAST (Semgrep + Bandit) ====================
+sast-semgrep:
+  stage: sast
+  image:
+    name: returntocorp/semgrep:latest
+    entrypoint: [""]
+  tags: [ci]
+  script:
+    - semgrep --config auto --config security/semgrep/custom-rules.yaml --json -o semgrep-report.json services/ || true
+    - semgrep --config auto --config security/semgrep/custom-rules.yaml --severity ERROR services/
+  artifacts:
+    paths: [semgrep-report.json]
+    when: always
+    expire_in: 1 week
+  allow_failure: false
+
+sast-bandit:
+  stage: sast
+  image: python:3.11-slim
+  tags: [ci]
+  script:
+    - pip install bandit==1.8.2
+    - bandit -r services/ -f json -o bandit-report.json || true
+    - bandit -r services/ -ll
+  artifacts:
+    paths: [bandit-report.json]
+    when: always
+    expire_in: 1 week
+  allow_failure: true
+
+# ==================== 4. SCA (Trivy FS + pip-audit) ====================
+sca-trivy-fs:
+  stage: sca
+  image:
+    name: aquasec/trivy:latest
+    entrypoint: [""]
+  tags: [ci]
+  script:
+    - trivy fs --scanners vuln --severity $TRIVY_SEVERITY --exit-code 1 --format json -o trivy-fs-report.json services/
+    - trivy fs --scanners vuln --severity $TRIVY_SEVERITY --exit-code 1 services/
+  artifacts:
+    paths: [trivy-fs-report.json]
+    when: always
+    expire_in: 1 week
+  allow_failure: false
+
+sca-pip-audit:
+  stage: sca
+  image: python:3.11-slim
+  tags: [ci]
+  script:
+    - pip install --upgrade pip
+    - pip install "pip-audit>=2.8.0"
+    - |
+      IGNORE_ARGS=()
+      if [ -f .pip-audit-ignore ]; then
+        while IFS= read -r vuln; do
+          vuln=$(echo "$vuln" | tr -d '\r' | xargs)
+          if [[ -n "$vuln" && "$vuln" != \#* ]]; then
+            IGNORE_ARGS+=("--ignore-vuln" "$vuln")
+          fi
+        done < .pip-audit-ignore
+        echo "Игнорируются: ${IGNORE_ARGS[*]}"
+      fi
+    - |
+      # Создаём директорию для отчётов
+      mkdir -p pip-audit-reports
+      
+      # Проходим по каждому сервису и сохраняем отдельный отчёт
+      for svc in collector analyzer responder reporter gateway; do
+        echo "=== pip-audit: $svc ==="
+        pip-audit -r services/$svc/requirements.txt \
+          --strict \
+          --format json \
+          --output "pip-audit-reports/${svc}.json" \
+          "${IGNORE_ARGS[@]}" || echo "Warning: $svc has vulnerabilities"
+      done
+      
+      # Создаём сводный отчёт
+      echo '{"services": [' > pip-audit-report.json
+      first=true
+      for svc in collector analyzer responder reporter gateway; do
+        if [ "$first" = true ]; then
+          first=false
+        else
+          echo "," >> pip-audit-report.json
+        fi
+        echo "{\"service\": \"$svc\", \"report\": $(cat pip-audit-reports/${svc}.json)}" >> pip-audit-report.json
+      done
+      echo ']}' >> pip-audit-report.json
+      
+      ls -la pip-audit-reports/
+  artifacts:
+    paths:
+      - pip-audit-reports/
+      - pip-audit-report.json
+    when: always
+    expire_in: 1 week
+  allow_failure: true  # пока мягкий гейт
+
+# ==================== 5. UNIT TESTS (matrix) ====================
+test-service:
+  stage: test
+  image: python:3.11-slim
+  tags: [ci]
+  parallel:
+    matrix:
+      - SERVICE: [collector, analyzer, responder, reporter, gateway]
+  cache:
+    key: "${CI_COMMIT_REF_SLUG}-${SERVICE}-pip"
+    paths: [.cache/pip]
+  before_script:
+    - cd services/${SERVICE}
+    - pip install -r requirements.txt
+    - pip install pytest==8.3.4 pytest-asyncio==0.24.0 pytest-cov==6.0.0 httpx==0.28.1
+  script:
+    - pytest tests/ -v --cov=src --cov-report=term-missing --cov-report=xml --junitxml=report.xml
+  artifacts:
+    when: always
+    paths:
+      - services/${SERVICE}/coverage.xml
+      - services/${SERVICE}/report.xml
+    reports:
+      junit: services/${SERVICE}/report.xml
+      coverage_report:
+        coverage_format: cobertura
+        path: services/${SERVICE}/coverage.xml
+    expire_in: 1 week
+  coverage: '/TOTAL.*\s+(\d+\%)$/'
+  allow_failure: false
+
+# ==================== 6. BUILD (Buildah matrix) ====================
+build-service:
+  stage: build
+  image: quay.io/buildah/stable:latest
+  tags: [ci, buildah]
+  parallel:
+    matrix:
+      - SERVICE: [collector, analyzer, responder, reporter, gateway]
+  variables:
+    STORAGE_DRIVER: vfs
+    BUILDAH_FORMAT: docker
+    BUILDAH_ISOLATION: chroot
+  before_script:
+    - buildah login -u "$CI_REGISTRY_USER" --password "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY"
+  script:
+    - cd services/${SERVICE}
+    - buildah --storage-driver vfs build --ulimit nofile=65536:65536 --layers -t "${CI_REGISTRY_IMAGE}/${SERVICE}:${CI_COMMIT_SHORT_SHA}" -t "${CI_REGISTRY_IMAGE}/${SERVICE}:latest" .
+    - buildah --storage-driver vfs push "${CI_REGISTRY_IMAGE}/${SERVICE}:${CI_COMMIT_SHORT_SHA}"
+    - buildah --storage-driver vfs push "${CI_REGISTRY_IMAGE}/${SERVICE}:latest"
+    - buildah logout "$CI_REGISTRY"
+  retry:
+    max: 2
+    when: runner_system_failure
+
+# ==================== 7. SBOM ====================
+sbom-cyclonedx:
+  stage: sbom
+  image: python:3.11-slim
+  tags: [ci]
+  script:
+    - pip install "cyclonedx-bom>=9.0.0"
+    - |
+      for svc in collector analyzer responder reporter gateway; do
+        echo "=== SBOM: $svc ===";
+        cd services/$svc;
+        cyclonedx-py requirements requirements.txt -o ../../sbom-$svc.json --of JSON || true;
+        cd ../..;
+      done
+    - ls -la sbom-*.json
+  artifacts:
+    paths:
+      - sbom-collector.json
+      - sbom-analyzer.json
+      - sbom-responder.json
+      - sbom-reporter.json
+      - sbom-gateway.json
+    expire_in: 1 month
+  allow_failure: true  # SBOM не блокирует деплой
+
+# ==================== 8. CONTAINER SCANNING (Trivy Image matrix) ====================
+container-scan-service:
+  stage: container-scan
+  image:
+    name: aquasec/trivy:latest
+    entrypoint: [""]
+  tags: [ci]
+  parallel:
+    matrix:
+      - SERVICE: [collector, analyzer, responder, reporter, gateway]
+  variables:
+    TRIVY_USERNAME: "$CI_REGISTRY_USER"
+    TRIVY_PASSWORD: "$CI_REGISTRY_PASSWORD"
+  script:
+    - trivy image --severity "$TRIVY_SEVERITY" --exit-code 1 --ignore-unfixed --format json -o trivy-image-report.json "${CI_REGISTRY_IMAGE}/${SERVICE}:${CI_COMMIT_SHORT_SHA}"
+  artifacts:
+    paths:
+      - trivy-image-report.json
+    when: always
+    expire_in: 1 week
+  allow_failure: true
+
+# ==================== 9. IaC SCANNING ====================
+iac-checkov:
+  stage: iac-scan
+  image:
+    name: bridgecrew/checkov:latest
+    entrypoint: [""]
+  tags: [ci]
+  script:
+    - checkov -d infra/helm/threat-monitor --framework helm --compact --quiet --output json --output-file-path checkov-report.json || true
+    - checkov -d infra/helm/threat-monitor --framework helm --compact
+  artifacts:
+    paths: [checkov-report.json]
+    when: always
+    expire_in: 1 week
+  allow_failure: true  # мягкий гейт
+
+# ==================== 10. DEPLOY ====================
+deploy-to-minikube:
+  stage: deploy
+  image:
+    name: alpine/helm:3.14.0
+    entrypoint: [""]
+  tags: [ci, k8s]
+  variables:
+    HOME: "/root"
+    KUBECONFIG: "/root/.kube/config"
+  before_script:
+    - apk add --no-cache curl
+    - curl -sLO "https://dl.k8s.io/release/$(curl -sL https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+    - chmod +x kubectl
+    - mv kubectl /usr/local/bin/kubectl
+    - mkdir -p "$HOME/.kube"
+    - echo -n "$KUBECONFIG_FILE" | base64 -d > "$KUBECONFIG"
+    - chmod 600 "$KUBECONFIG"
+    - kubectl cluster-info
+  script:
+    - kubectl create namespace "$KUBE_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+    - helm upgrade --install threat-monitor ./infra/helm/threat-monitor
+        --namespace "$KUBE_NAMESPACE"
+        --set global.image.repository="${CI_REGISTRY_IMAGE}"
+        --set global.image.tag="${CI_COMMIT_SHORT_SHA}"
+        --values ./infra/helm/threat-monitor/values-ci.yaml
+    - kubectl rollout status deployment -n "$KUBE_NAMESPACE" --timeout=120s
+    - kubectl get pods -n "$KUBE_NAMESPACE"
+    - kubectl get svc -n "$KUBE_NAMESPACE"
+  environment:
+    name: development
+    url: http://84.201.132.181:30080
+  only:
+    - main
